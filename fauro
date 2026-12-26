@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+import gi
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gtk, GLib
+import ipaddress
+import os
+import sys
+import time
+
+STATES = {
+    "01": "ESTABLISHED",
+    "02": "SYN_SENT",
+    "03": "SYN_RECV",
+    "04": "FIN_WAIT1",
+    "05": "FIN_WAIT2",
+    "06": "TIME_WAIT",
+    "07": "CLOSING",
+    "08": "CLOSE_WAIT",
+    "09": "LAST_ACK",
+    "0A": "LISTEN",
+    "0B": "CLOSE",
+}
+
+SOURCES = (
+    ("/proc/net/tcp", "TCP"),
+    ("/proc/net/tcp6", "TCP6"),
+    ("/proc/net/udp", "UDP"),
+    ("/proc/net/udp6", "UDP6"),
+)
+
+
+def decode_address(hex_value):
+    if len(hex_value) == 8:
+        value = int(hex_value, 16)
+        return ".".join(str((value >> (8 * i)) & 0xFF) for i in range(4))
+    raw = bytes.fromhex(hex_value)
+    reordered = b""
+    for i in range(0, len(raw), 4):
+        reordered += raw[i:i + 4][::-1]
+    return str(ipaddress.IPv6Address(reordered))
+
+
+def read_connections():
+    result = []
+    for path, proto in SOURCES:
+        try:
+            with open(path) as handle:
+                lines = handle.read().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 10:
+                continue
+            local_hex, local_port = parts[1].split(":")
+            remote_hex, remote_port = parts[2].split(":")
+            state = STATES.get(parts[3], parts[3])
+            if state == "CLOSE":
+                continue
+            result.append({
+                "proto": proto,
+                "local": "%s:%d" % (decode_address(local_hex), int(local_port, 16)),
+                "remote": "%s:%d" % (decode_address(remote_hex), int(remote_port, 16)),
+                "state": state,
+                "inode": parts[9],
+            })
+    return result
+
+
+def read_processes():
+    mapping = {}
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open("/proc/%s/comm" % pid) as handle:
+                comm = handle.read().strip()
+        except OSError:
+            continue
+        try:
+            with os.scandir("/proc/%s/fd" % pid) as entries:
+                for entry in entries:
+                    try:
+                        target = os.readlink(entry.path)
+                    except OSError:
+                        continue
+                    if target.startswith("socket:["):
+                        mapping[target[8:-1]] = (pid, comm)
+        except OSError:
+            continue
+    return mapping
+
+
+def read_traffic():
+    received = 0
+    sent = 0
+    try:
+        with open("/proc/net/dev") as handle:
+            lines = handle.read().splitlines()[2:]
+    except OSError:
+        return 0, 0
+    for line in lines:
+        name, rest = line.split(":", 1)
+        if name.strip() == "lo":
+            continue
+        fields = rest.split()
+        received += int(fields[0])
+        sent += int(fields[8])
+    return received, sent
+
+
+def format_rate(bytes_per_second):
+    if bytes_per_second >= 1024 * 1024:
+        return "%.1f МБ/с" % (bytes_per_second / (1024 * 1024))
+    if bytes_per_second >= 1024:
+        return "%.1f КБ/с" % (bytes_per_second / 1024)
+    return "%d Б/с" % bytes_per_second
+
+
+class FauroWindow(Gtk.ApplicationWindow):
+    def __init__(self, application):
+        super().__init__(application=application, title="Fauro")
+        self.set_default_size(920, 560)
+        self.rows = {}
+        self.last_traffic = read_traffic()
+        self.last_traffic_time = time.monotonic()
+        self.filter_text = ""
+        self.process_cache = {}
+        self.cache_age = 0
+
+        header = Gtk.HeaderBar()
+        title_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        app_icon = Gtk.Image.new_from_icon_name("fauro")
+        app_icon.set_pixel_size(22)
+        title_box.append(app_icon)
+        title = Gtk.Label(label="Fauro")
+        title.add_css_class("title")
+        title_box.append(title)
+        header.set_title_widget(title_box)
+        self.set_icon_name("fauro")
+
+        self.refresh_toggle = Gtk.Switch()
+        self.refresh_toggle.set_active(True)
+        self.refresh_toggle.set_valign(Gtk.Align.CENTER)
+        self.refresh_toggle.connect("notify::active", self.on_toggle_refresh)
+        header.pack_end(self.refresh_toggle)
+
+        if os.geteuid() != 0:
+            root_button = Gtk.Button(label="От root")
+            root_button.set_tooltip_text("Показать процессы всех приложений")
+            root_button.connect("clicked", self.relaunch_as_root)
+            header.pack_start(root_button)
+
+        self.set_titlebar(header)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.set_child(outer)
+
+        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        toolbar.set_margin_top(8)
+        toolbar.set_margin_bottom(8)
+        toolbar.set_margin_start(12)
+        toolbar.set_margin_end(12)
+        outer.append(toolbar)
+
+        self.search = Gtk.SearchEntry()
+        self.search.set_placeholder_text("Фильтр: процесс, адрес, порт…")
+        self.search.set_hexpand(True)
+        self.search.connect("search-changed", self.on_search)
+        toolbar.append(self.search)
+
+        self.stats = Gtk.Label(label="")
+        self.stats.set_valign(Gtk.Align.CENTER)
+        toolbar.append(self.stats)
+
+        columns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        columns.set_margin_start(12)
+        columns.set_margin_end(12)
+        columns.add_css_class("column-head")
+        outer.append(columns)
+
+        widths = (150, 70, 190, 190, 130)
+        names = ("Приложение", "PID", "Локальный адрес", "Удалённый адрес", "Состояние")
+        for width, name in zip(widths, names):
+            label = Gtk.Label(label=name)
+            label.set_width_chars(0)
+            label.set_size_request(width, -1)
+            label.set_xalign(0)
+            label.add_css_class("heading")
+            columns.append(label)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_vexpand(True)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        outer.append(scroll)
+
+        self.listbox = Gtk.ListBox()
+        self.listbox.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.listbox.add_css_class("connections")
+        scroll.set_child(self.listbox)
+
+        style = Gtk.CssProvider()
+        style.load_from_data(b"""
+            .column-head { background: alpha(@borders, 0.35); padding: 6px 0; }
+            .column-head heading { font-weight: 600; font-size: 0.9em; }
+            .connections row { padding: 5px 12px; }
+            .mono { font-family: monospace; }
+            .muted { opacity: 0.65; }
+        """)
+        Gtk.StyleContext.add_provider_for_display(
+            self.get_display(), style, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        self.timer_id = GLib.timeout_add(1500, self.tick)
+        self.tick()
+
+    def on_toggle_refresh(self, switch, _param):
+        if switch.get_active():
+            if not self.timer_id:
+                self.timer_id = GLib.timeout_add(1500, self.tick)
+        else:
+            if self.timer_id:
+                GLib.source_remove(self.timer_id)
+                self.timer_id = 0
+
+    def on_search(self, entry):
+        self.filter_text = entry.get_text().strip().lower()
+        for row in self.rows.values():
+            self.apply_filter(row)
+
+    def apply_filter(self, row):
+        if not self.filter_text:
+            row.set_visible(True)
+            return
+        row.set_visible(self.filter_text in row.haystack)
+
+    def relaunch_as_root(self, _button):
+        os.execvp("pkexec", ["pkexec", sys.executable, os.path.abspath(__file__)])
+
+    def build_row(self, item):
+        row = Gtk.ListBoxRow()
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row.set_child(box)
+
+        texts = (
+            (item["comm"], 150, "process"),
+            (item["pid"], 70, "pid"),
+            (item["local"], 190, "local"),
+            (item["remote"], 190, "remote"),
+            (item["state"], 130, "state"),
+        )
+        for text, width, field in texts:
+            label = Gtk.Label(label=text)
+            label.set_size_request(width, -1)
+            label.set_xalign(0)
+            label.set_ellipsize(3)
+            if field in ("local", "remote", "pid"):
+                label.add_css_class("mono")
+            if field == "state":
+                label.add_css_class("muted")
+            box.append(label)
+            setattr(row, "label_" + field, label)
+
+        row.haystack = " ".join((
+            item["comm"], item["pid"], item["local"], item["remote"],
+            item["state"], item["proto"],
+        )).lower()
+        return row
+
+    def tick(self):
+        connections = read_connections()
+        inodes = {conn["inode"] for conn in connections}
+        if inodes - set(self.process_cache) or self.cache_age >= 20:
+            self.process_cache = read_processes()
+            self.cache_age = 0
+        else:
+            self.cache_age += 1
+        processes = self.process_cache
+
+        items = []
+        for conn in connections:
+            pid, comm = processes.get(conn["inode"], ("—", "неизвестно"))
+            items.append({
+                "comm": comm,
+                "pid": pid,
+                "local": conn["local"],
+                "remote": conn["remote"],
+                "state": conn["state"],
+                "proto": conn["proto"],
+            })
+
+        items.sort(key=lambda it: (
+            it["state"] not in ("ESTABLISHED", "LISTEN"),
+            it["comm"],
+            it["remote"],
+        ))
+
+        keys = [(it["proto"], it["local"], it["remote"], it["state"], it["pid"]) for it in items]
+        current_keys = list(self.rows.keys())
+
+        if keys != current_keys:
+            while self.listbox.get_first_child():
+                self.listbox.remove(self.listbox.get_first_child())
+            self.rows = {}
+            for item, key in zip(items, keys):
+                row = self.build_row(item)
+                self.rows[key] = row
+                self.listbox.append(row)
+                self.apply_filter(row)
+        else:
+            for item, key in zip(items, keys):
+                row = self.rows[key]
+                row.label_process.set_text(item["comm"])
+                row.label_state.set_text(item["state"])
+
+        received, sent = read_traffic()
+        now = time.monotonic()
+        elapsed = now - self.last_traffic_time
+        if elapsed > 0:
+            rate_in = max(0, (received - self.last_traffic[0]) / elapsed)
+            rate_out = max(0, (sent - self.last_traffic[1]) / elapsed)
+            self.stats.set_text(
+                "Соединений: %d   ↓ %s   ↑ %s" % (
+                    len(items), format_rate(rate_in), format_rate(rate_out)))
+        self.last_traffic = (received, sent)
+        self.last_traffic_time = now
+
+        return True
+
+
+class FauroApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="dev.fauro.monitor")
+
+    def do_activate(self):
+        window = self.props.active_window
+        if not window:
+            window = FauroWindow(self)
+        window.present()
+
+
+if __name__ == "__main__":
+    sys.exit(FauroApp().run(sys.argv))

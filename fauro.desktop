@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Fauro
+GenericName=Сетевой монитор
+Comment=Мониторинг сетевых соединений
+Exec=/home/maksim/fauro-app/fauro
+Icon=/home/maksim/fauro-app/fauro.png
+Terminal=false
+Categories=Network;Monitor;
+StartupNotify=true
